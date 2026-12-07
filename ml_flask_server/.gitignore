@@ -1,0 +1,7 @@
+
+# test output
+.coverage
+coverage.xml
+pytest-report.xml
+.pytest_cache/
+__pycache__/
