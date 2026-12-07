@@ -1,0 +1,157 @@
+name: CI - Tests & Coverage
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend:
+    name: Flask + ML model (pytest)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ml_flask_server
+    outputs:
+      passed: ${{ steps.numbers.outputs.passed }}
+      failed: ${{ steps.numbers.outputs.failed }}
+      xfailed: ${{ steps.numbers.outputs.xfailed }}
+      coverage: ${{ steps.numbers.outputs.coverage }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"   # same version as the project's venv / model
+          cache: pip
+          cache-dependency-path: ml_flask_server/requirements-dev.txt
+
+      - name: Install dependencies
+        run: pip install -r requirements-dev.txt
+
+      - name: Lint (syntax errors & undefined names fail the build)
+        run: |
+          flake8 . --exclude=myenv --select=E9,F63,F7,F82 --show-source --statistics
+          flake8 . --exclude=myenv --exit-zero --max-line-length=120 --statistics
+
+      - name: Run tests
+        run: >
+          pytest --junitxml=pytest-report.xml
+          --cov=. --cov-report=term --cov-report=xml:coverage.xml
+
+      - name: Extract numbers
+        id: numbers
+        if: always()
+        run: |
+          python - <<'EOF' >> "$GITHUB_OUTPUT"
+          import xml.etree.ElementTree as ET, os
+          s = ET.parse("pytest-report.xml").getroot()
+          s = s if s.tag == "testsuite" else s.find("testsuite")
+          total, fail = int(s.get("tests")), int(s.get("failures")) + int(s.get("errors"))
+          skipped = int(s.get("skipped"))
+          print(f"passed={total - fail - skipped}")
+          print(f"failed={fail}")
+          print(f"xfailed={skipped}")
+          cov = "n/a"
+          if os.path.exists("coverage.xml"):
+              cov = f"{float(ET.parse('coverage.xml').getroot().get('line-rate')) * 100:.1f}%"
+          print(f"coverage={cov}")
+          EOF
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: backend-test-report
+          path: |
+            ml_flask_server/pytest-report.xml
+            ml_flask_server/coverage.xml
+
+  frontend:
+    name: Next.js helpers (vitest)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: capstone
+    outputs:
+      passed: ${{ steps.numbers.outputs.passed }}
+      failed: ${{ steps.numbers.outputs.failed }}
+      coverage: ${{ steps.numbers.outputs.coverage }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: capstone/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Run tests
+        run: npx vitest run --coverage --reporter=default --reporter=json --outputFile.json=vitest-report.json
+
+      - name: Extract numbers
+        id: numbers
+        if: always()
+        run: |
+          node -e '
+            const fs = require("fs");
+            const r = fs.existsSync("vitest-report.json") ? JSON.parse(fs.readFileSync("vitest-report.json")) : {};
+            const c = fs.existsSync("coverage/coverage-summary.json")
+              ? JSON.parse(fs.readFileSync("coverage/coverage-summary.json")).total.lines.pct + "%" : "n/a";
+            console.log(`passed=${r.numPassedTests ?? 0}`);
+            console.log(`failed=${r.numFailedTests ?? 0}`);
+            console.log(`coverage=${c}`);
+          ' >> "$GITHUB_OUTPUT"
+
+  report:
+    name: Test numbers
+    needs: [backend, frontend]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Build report
+        env:
+          B_PASS: ${{ needs.backend.outputs.passed }}
+          B_FAIL: ${{ needs.backend.outputs.failed }}
+          B_XFAIL: ${{ needs.backend.outputs.xfailed }}
+          B_COV: ${{ needs.backend.outputs.coverage }}
+          F_PASS: ${{ needs.frontend.outputs.passed }}
+          F_FAIL: ${{ needs.frontend.outputs.failed }}
+          F_COV: ${{ needs.frontend.outputs.coverage }}
+        run: |
+          {
+            echo "<!-- test-numbers -->"
+            echo "## 🌱 Test results"
+            echo ""
+            echo "| Suite | ✅ Passed | ❌ Failed | ⚠️ Known issues (xfail) | Line coverage |"
+            echo "|---|---:|---:|---:|---:|"
+            echo "| Flask server + ML model | ${B_PASS:-0} | ${B_FAIL:-?} | ${B_XFAIL:-0} | ${B_COV:-n/a} |"
+            echo "| Next.js helpers | ${F_PASS:-0} | ${F_FAIL:-?} | – | ${F_COV:-n/a} |"
+            echo ""
+            echo "Test case list: [TEST_CASES.md](../blob/${{ github.sha }}/TEST_CASES.md)"
+          } > report.md
+          cat report.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Post / update PR comment
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const body = require('fs').readFileSync('report.md', 'utf8');
+            const { owner, repo } = context.repo;
+            const issue_number = context.issue.number;
+            const comments = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number });
+            const old = comments.find(c => c.body.includes('<!-- test-numbers -->'));
+            if (old) await github.rest.issues.updateComment({ owner, repo, comment_id: old.id, body });
+            else await github.rest.issues.createComment({ owner, repo, issue_number, body });

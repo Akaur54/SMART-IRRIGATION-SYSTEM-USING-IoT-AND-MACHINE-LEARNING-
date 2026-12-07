@@ -4,7 +4,7 @@ import { db } from '@/utils/db';
 import { OUTPUT } from '@/utils/Schema';
 import moment from 'moment';
 import { useUser } from '@clerk/nextjs';
-import { numeric } from 'drizzle-orm/sqlite-core';
+import { CROP_TYPES, alertForPrediction, buildPredictPayload, parseWeather } from '@/lib/irrigation';
 
 const ApiKey = "d238ad9f66db9aa586be86c213309a23";
 
@@ -23,10 +23,7 @@ export default function Form({ setPrediction }: FormProps) {
   const [alertType, setAlertType] = useState<'success' | 'warning' | null>(null);
   const { user } = useUser();
 
-  const cropTypes = [
-    'Coffee', 'Garden Flowers', 'Groundnuts', 'Maize',
-    'Paddy', 'Potato', 'Pulse', 'Sugarcane', 'Wheat', 'Cotton'
-  ];
+  const cropTypes = CROP_TYPES;
 
   const handleChange = (setter: React.Dispatch<React.SetStateAction<string>>) => (e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement>) => {
     setter(e.target.value);
@@ -37,9 +34,10 @@ export default function Form({ setPrediction }: FormProps) {
       try {
         const response = await fetch(`https://api.openweathermap.org/data/2.5/weather?q=${city},${country}&appid=${ApiKey}&units=metric`);
         const data = await response.json();
-        if (data.main) {
-          setTemperature(data.main.temp.toFixed(2));
-          setHumidity(data.main.humidity.toFixed(2));
+        const weather = parseWeather(data);
+        if (weather) {
+          setTemperature(weather.temperature);
+          setHumidity(weather.humidity);
         } else {
           console.error("Weather data is not in expected format:", data);
         }
@@ -120,11 +118,6 @@ export default function Form({ setPrediction }: FormProps) {
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
   
-    const cropValues = cropTypes.reduce((acc, crop) => {
-      acc[crop] = crop === cropType ? 1 : 0;
-      return acc;
-    }, {} as { [key: string]: number });
-  
     try {
       // Prepare default prediction and soil moisture
       let prediction: number;
@@ -135,23 +128,18 @@ export default function Form({ setPrediction }: FormProps) {
         prediction = 1; // Force prediction to indicate irrigation is needed
         adjustedSoilMoisture = 20; // Example value indicating dry soil
       } else {
-        const response = await axios.post('http://127.0.0.1:5000/predict', {
-          SoilMoisture: adjustedSoilMoisture,
-          temperature: parseFloat(temperature),
-          Humidity: parseFloat(humidity),
-          ...cropValues,
-        });
+        const response = await axios.post(
+          'http://127.0.0.1:5000/predict',
+          buildPredictPayload(adjustedSoilMoisture, parseFloat(temperature), parseFloat(humidity), cropType),
+        );
         prediction = response.data.prediction;
       }
   
       setPrediction(prediction);
   
-      setAlertMessage(
-        prediction === 0
-          ? 'No need to irrigate right now.'
-          : 'Need to irrigate.'
-      );
-      setAlertType(prediction === 0 ? 'success' : 'warning');
+      const alert = alertForPrediction(prediction);
+      setAlertMessage(alert.message);
+      setAlertType(alert.type);
   
       // Save data to DB
       await saveInDb(

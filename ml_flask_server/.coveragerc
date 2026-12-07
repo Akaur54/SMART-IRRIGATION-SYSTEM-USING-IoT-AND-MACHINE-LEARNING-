@@ -1,0 +1,6 @@
+[run]
+omit =
+    tests/*
+    myenv/*
+    # Legacy file: opens COM7 at import and defines two Flask apps; not used by the dashboard.
+    app.py
